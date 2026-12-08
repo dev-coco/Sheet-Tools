@@ -26,7 +26,6 @@ function clickSheetByName (sheetName) {
       return true
     }
   }
-  console.warn(`未找到 Sheet: ${sheetName}`)
   return false
 }
 
@@ -52,8 +51,9 @@ function sendSheetsInfo () {
 // 监听 Sidepanel 请求
 chrome.runtime.onMessage.addListener(msg => {
   if (msg.action === 'switchSheet') {
-    console.log('切换 Sheet:', msg.sheetName)
     clickSheetByName(msg.sheetName)
+  } else if (msg.action === 'getSheetInfo') {
+    sendSheetsInfo()
   }
 })
 

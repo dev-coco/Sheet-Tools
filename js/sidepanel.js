@@ -17,6 +17,7 @@ const notify = text => {
       color: '#ffffff', // 白色字体
       fontWeight: '700',
       fontSize: '18px',
+      whiteSpace: 'normal',
       boxShadow: '0 4px 16px rgba(44, 95, 45, 0.5)' // 适量阴影增加层次感
     }
   }).showToast()
@@ -28,6 +29,25 @@ const notify = text => {
  * @param {string} showStr - 复制成功后的提示
  */
 const copy = (text, showStr = '已复制') => navigator.clipboard.writeText(text).then(() => notify(showStr))
+
+/**
+ * @description 格式化表格 ID
+ * @param {string} text - 文本
+ * @returns {string} 格式化后的文本
+ */
+function formatSheetId (text) {
+  if (/IMPORTRANGE.+\)/.test(text)) {
+    text = text.replace(/IMPORTRANGE\("|",.+/g, '').replace(/.+\/d\/|\/.+|\?.+|=/g, '')
+  } else {
+    text = text
+      .split('\n')
+      .map(url => {
+        return url.replace(/.+\/d\/|\/.+|\?.+|"/g, '')
+      })
+      .join('\n')
+  }
+  return text
+}
 
 const accordionBtn = document.getElementById('sheet-accordion-btn')
 const accordionContent = document.getElementById('sheet-accordion-content')
@@ -43,6 +63,17 @@ chrome.runtime.onMessage.addListener(msg => {
     renderList(searchInput.value)
   }
 })
+
+function requestSheetsInfo () {
+  chrome.tabs.query({ active: true, currentWindow: true }, tabs => {
+    chrome.tabs.sendMessage(tabs[0].id, {
+      action: 'getSheetInfo'
+    })
+  })
+}
+
+// 第一次打开的时候主动查询当前分页
+requestSheetsInfo()
 
 // 折叠菜单展开/收起
 accordionBtn.addEventListener('click', () => {
@@ -152,20 +183,46 @@ document.getElementById('open-sheet').addEventListener('click', async () => {
 })
 
 // 提取表格 ID
-document.getElementById('parse-sheetId').addEventListener('click', async () => {
-  let text = await getClipboard()
-  if (/IMPORTRANGE.+\)/.test(text)) {
-    text = text.replace(/IMPORTRANGE\("|",.+/g, '').replace(/.+\/d\/|\/.+|\?.+|=/g, '')
-  } else {
-    text = text
+// document.getElementById('parse-sheetId').addEventListener('click', async () => {
+//   const text = await getClipboard()
+//   copy(formatSheetId(text))
+// })
+
+// 行重复按钮
+const parseSheetIdBtn = document.getElementById('parse-sheetId')
+
+parseSheetIdBtn.addEventListener('click', () => {
+  if (clickTimer) return
+  clickTimer = setTimeout(() => {
+    parseSheetId(false)
+    clickTimer = null
+  }, 250)
+})
+
+parseSheetIdBtn.addEventListener('dblclick', () => {
+  clearTimeout(clickTimer)
+  clickTimer = null
+  parseSheetId(true)
+})
+
+/**
+ * @description 行重复
+ * @param {boolean} isDouble - 是否双击
+ * @example
+ *   双击 - 每行之间加入指定数量间隔
+ *   单击 - 内容重复指定数量行
+ */
+async function parseSheetId (isDouble) {
+  const text = await getClipboard()
+  let output = formatSheetId(text)
+  if (isDouble) {
+    output = output
       .split('\n')
-      .map(url => {
-        return url.replace(/.+\/d\/|\/.+|\?.+|"/g, '')
-      })
+      .map(x => `"${x}"`)
       .join('\n')
   }
-  copy(text)
-})
+  copy(output)
+}
 
 // 行重复按钮
 const rowRepeatBtn = document.getElementById('row-repeat')
@@ -196,7 +253,7 @@ async function rowRepeat (isDouble) {
   const text = await getClipboard()
   const content = text.split('\n')
 
-  let result = []
+  const result = []
   if (isDouble) {
     for (let i = 0; i < content.length; i++) {
       result.push(content[i])
@@ -242,7 +299,7 @@ async function columnRepeat (isDouble) {
   const repeatIndex = prompt('需要重复的次数')
   const text = await getClipboard()
   const content = text.split('\t')
-  let result = []
+  const result = []
 
   if (isDouble) {
     for (let i = 0; i < content.length; i++) {
@@ -325,7 +382,7 @@ async function setWildcard (isDouble) {
     const cells = line.split('\t')
     const row = []
 
-    for (let str of cells) {
+    for (const str of cells) {
       const raw = str.trim()
 
       // 空白保持原样
@@ -358,7 +415,7 @@ document.getElementById('split-func-oneline').addEventListener('click', async ()
   const list = text.match(/.+/g)
   const splitText = list
     .map(str => {
-      str = str.trim().replace(/;$/g, '')
+      str = str.trim().replace(/[;,]$/g, '')
       return `=${str}`
     })
     .join('\n')
@@ -433,8 +490,86 @@ referenceConvertBtn.addEventListener('click', async () => {
     copy(removeFunc)
   } else {
     const splistText = text.split('!')
-    const sheetName = splistText[0].replace(/^'|'$/g, '').replace(/''/g, `'`)
+    const sheetName = splistText[0].replace(/^'|'$/g, '').replace(/''/g, "'")
     const range = splistText[1].replace(/\$/g, '')
     copy(`INDIRECT("${sheetName}!${range}")`)
   }
 })
+
+document.getElementById('authorize-sheet').addEventListener('click', async () => {
+  const [tab] = await chrome.tabs.query({
+    active: true,
+    currentWindow: true
+  })
+
+  const rawHtml = await chrome.scripting.executeScript({
+    target: { tabId: tab.id },
+    func: () => document.documentElement.outerHTML
+  })
+
+  const match = rawHtml[0].result.match(/(?<=token":").*?(?=")/)
+  if (!match) throw new Error('未找到 token')
+
+  const token = match[0]
+  const sheetId = formatSheetId(tab.url)
+
+  const input = prompt('请输入表格 URL，每行一个：')
+  if (!input) return
+
+  const urls = input.match(/.+/g)
+  if (!urls.length) return
+
+  let success = 0
+  let failed = 0
+
+  // 分批执行，每批最多 30 个
+  for (let i = 0; i < urls.length; i += 15) {
+    const batch = urls.slice(i, i + 15)
+
+    await Promise.allSettled(
+      batch.map(async url => {
+        const authSheetId = formatSheetId(url)
+
+        try {
+          const param = {
+            donorDocId: authSheetId,
+            token,
+            includes_info_params: true,
+            cros_files: false
+          }
+
+          const response = await fetch(`https://docs.google.com/spreadsheets/d/${sheetId}/externaldata/addimportrangepermissions?${new URLSearchParams(param)}`, {
+            method: 'POST'
+          })
+
+          const text = await response.text()
+          const data = JSON.parse(text.split('\n')[1])
+
+          if (!data.success) {
+            throw new Error('授权失败')
+          }
+
+          success++
+          notify(`已授权 ${authSheetId}`)
+        } catch (error) {
+          failed++
+          notify(`授权失败 ${authSheetId}`)
+        }
+      })
+    )
+  }
+
+  notify(`全部完成：成功 ${success} 个，失败 ${failed} 个`)
+})
+
+// 云端链接转换预览图
+function fileToPreview () {
+  const textarea = document.querySelector('.main-textarea').value
+  const urls = textarea.match(/.+/g)
+  const arr = []
+  urls.forEach(url => {
+    const fileId = url.replace(/.+\/d\/|\/.+/g, '')
+    arr.push(`=IMAGE("https://drive.google.com/thumbnail?id=${fileId}")`)
+  })
+  copy(arr.join('\n'))
+}
